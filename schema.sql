@@ -9,9 +9,10 @@ CREATE TABLE IF NOT EXISTS conversations (
 
 CREATE TABLE IF NOT EXISTS messages (
   id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  conversation_id INT UNSIGNED NOT NULL,  -- Must match INT UNSIGNED!
-  role ENUM('user', 'assistant') NOT NULL,
+  conversation_id INT UNSIGNED NOT NULL,
+  role ENUM('user', 'assistant', 'system', 'tool') NOT NULL,
   content TEXT NOT NULL,
+  tool_call_id VARCHAR(255) NULL,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_messages_conversation 
     FOREIGN KEY (conversation_id) 
