@@ -1,308 +1,349 @@
 import "dotenv/config";
-import express, { json } from "express";
+import express from "express";
 import cors from "cors";
-import OpenAI from "openai";
 import mysql from "mysql2/promise";
-
-const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const MAX_HISTORY = 40;
-
-const SYSTEM_PROMPT = `You are Kelee, an intelligent AI assistant that helps users complete services on Kenya's e-Citizen portal.
-
-Guidelines:
-1. When a user asks you to fill out or complete an e-Citizen form, call 'read_page_state' first to inspect the current DOM inputs.
-2. Match user information (National ID, full name, phone number, email) to the fields identified in the page state.
-3. Call 'fill_form_field' for each field that needs filling.
-4. Call 'click_element' to navigate or click buttons when needed.`;
-
-// Tool Declarations for  DOM Interaction
-const TOOLS = [
-  {
-    type: "function",
-    function: {
-      name: "read_page_state",
-      description: "Reads the current active tab's title and all visible form input fields (IDs, names, types, values).",
-      parameters: { type: "object", properties: {} },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "fill_form_field",
-      description: "Fills a text, number, email, or select input field on the active e-Citizen tab.",
-      parameters: {
-        type: "object",
-        properties: {
-          selector: {
-            type: "string",
-            description: "CSS selector for the input element (e.g., '#national_id', 'input[name=\"id_number\"]')",
-          },
-          value: {
-            type: "string",
-            description: "The text value to enter into the field",
-          },
-        },
-        required: ["selector", "value"],
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "click_element",
-      description: "Clicks a button, link, or submit element on the active e-Citizen page.",
-      parameters: {
-        type: "object",
-        properties: {
-          selector: {
-            type: "string",
-            description: "CSS selector for the clickable element (e.g., 'button[type=\"submit\"]', '#next_step')",
-          },
-        },
-        required: ["selector"],
-      },
-    },
-  },
-];
-
-const client = new OpenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
-});
+import {
+  HumanMessage,
+  AIMessage,
+  ToolMessage,
+} from "@langchain/core/messages";
+import { agent } from "./agent.js";
 
 const app = express();
+app.use(cors());
 app.use(express.json());
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (
-        !origin ||
-        origin.startsWith("chrome-extension://") ||
-        origin.includes("localhost") ||
-        origin.includes("127.0.0.1")
-      ) {
-        callback(null, true);
-      } else {
-        callback(new Error("Not allowed by CORS"));
-      }
-    },
-    credentials: true,
-  })
-);
 
+// MySQL connection pool for chat_db
 const pool = mysql.createPool({
-  host: process.env.DB_HOST || "127.0.0.1",
-  user: process.env.DB_USER,
-  password: process.env.DB_PASSWORD,
+  host: process.env.DB_HOST || "localhost",
+  port: Number(process.env.DB_PORT || 3306),
+  user: process.env.DB_USER || "root",
+  password: process.env.DB_PASSWORD || "",
   database: process.env.DB_NAME || "chat_db",
   waitForConnections: true,
   connectionLimit: 10,
+  queueLimit: 0,
 });
 
-// Loading all conversations
+const TOOL_ENVELOPE_PREFIX = "__KELEE_TOOL_CALLS__:";
+
+function encodeAssistantContent(text = "", toolCalls = []) {
+  if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+    return `${TOOL_ENVELOPE_PREFIX}${JSON.stringify({
+      text: text || "",
+      tool_calls: toolCalls,
+    })}`;
+  }
+  return text || "";
+}
+
+function decodeStoredAssistantContent(rawContent = "") {
+  if (typeof rawContent === "string" && rawContent.startsWith(TOOL_ENVELOPE_PREFIX)) {
+    try {
+      const parsed = JSON.parse(rawContent.slice(TOOL_ENVELOPE_PREFIX.length));
+      return {
+        text: parsed.text || "",
+        tool_calls: Array.isArray(parsed.tool_calls) ? parsed.tool_calls : [],
+      };
+    } catch {
+      return { text: rawContent, tool_calls: [] };
+    }
+  }
+  return { text: rawContent || "", tool_calls: [] };
+}
+
+function toLangChainMessages(rawMessages = []) {
+  return rawMessages
+    .filter((msg) => msg && msg.role)
+    .map((msg) => {
+      if (msg.role === "user") {
+        return new HumanMessage(msg.content ?? "");
+      }
+
+      if (msg.role === "assistant") {
+        let contentText = msg.content ?? "";
+        let toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+
+        if (typeof contentText === "string" && contentText.startsWith(TOOL_ENVELOPE_PREFIX)) {
+          const decoded = decodeStoredAssistantContent(contentText);
+          contentText = decoded.text;
+          if (toolCalls.length === 0) {
+            toolCalls = decoded.tool_calls;
+          }
+        }
+
+        // Skip completely empty placeholder assistant bubbles
+        if (!contentText && toolCalls.length === 0) {
+          return null;
+        }
+
+        return new AIMessage({
+          content: contentText,
+          tool_calls: toolCalls,
+        });
+      }
+
+      if (msg.role === "tool") {
+        return new ToolMessage({
+          content:
+            typeof msg.content === "string"
+              ? msg.content
+              : JSON.stringify(msg.content ?? ""),
+          tool_call_id: msg.tool_call_id ?? "",
+        });
+      }
+
+      return new HumanMessage(String(msg.content ?? ""));
+    })
+    .filter(Boolean);
+}
+
+async function ensureConversation(conversationId, firstMessageText = "") {
+  if (conversationId) {
+    const [rows] = await pool.query(
+      "SELECT id FROM conversations WHERE id = ? LIMIT 1",
+      [conversationId]
+    );
+    if (rows.length > 0) {
+      return Number(conversationId);
+    }
+  }
+
+  const cleanTitle =
+    String(firstMessageText || "New e-Citizen Chat")
+      .trim()
+      .slice(0, 60) || "New e-Citizen Chat";
+
+  const [result] = await pool.query(
+    "INSERT INTO conversations (title) VALUES (?)",
+    [cleanTitle]
+  );
+  return Number(result.insertId);
+}
+
+async function saveMessage({
+  conversationId,
+  role,
+  content,
+  toolCallId = null,
+}) {
+  await pool.query(
+    "INSERT INTO messages (conversation_id, role, content, tool_call_id) VALUES (?, ?, ?, ?)",
+    [conversationId, role, String(content ?? ""), toolCallId]
+  );
+}
+
+function writeSse(res, payload) {
+  res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+async function runAgentStream(res, { messages, userProfile, conversationId }) {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+
+  try {
+    writeSse(res, { type: "start", conversationId });
+
+    const stateOut = await agent.invoke({
+      messages,
+      userProfile: userProfile ?? null,
+    });
+
+    const lastMsg = stateOut.messages.at(-1);
+    let assistantText = "";
+    let formattedToolCalls = [];
+
+    if (AIMessage.isInstance(lastMsg)) {
+      if (typeof lastMsg.content === "string" && lastMsg.content.length > 0) {
+        assistantText = lastMsg.content;
+        writeSse(res, { type: "delta", text: assistantText });
+      }
+
+      if (Array.isArray(lastMsg.tool_calls) && lastMsg.tool_calls.length > 0) {
+        formattedToolCalls = lastMsg.tool_calls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: {
+            name: tc.name,
+            arguments: JSON.stringify(tc.args ?? {}),
+          },
+        }));
+
+        for (const toolCall of formattedToolCalls) {
+          writeSse(res, { type: "tool_call", toolCall });
+        }
+      }
+
+      if (assistantText || formattedToolCalls.length > 0) {
+        await saveMessage({
+          conversationId,
+          role: "assistant",
+          content: encodeAssistantContent(assistantText, formattedToolCalls),
+          toolCallId: null,
+        });
+      }
+    }
+
+    writeSse(res, { type: "done", conversationId });
+    res.end();
+  } catch (err) {
+    console.error("Agent stream error:", err);
+    writeSse(res, {
+      type: "error",
+      error: err.message || "Agent execution failed",
+    });
+    res.end();
+  }
+}
+
+// List conversations for Navbar sidebar
 app.get("/api/conversations", async (req, res) => {
   try {
-    const [rows] = await pool.execute(
-      "SELECT * FROM conversations ORDER BY id DESC"
+    const [rows] = await pool.query(
+      "SELECT id, title, created_at FROM conversations ORDER BY id DESC"
     );
     res.json(rows);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Database error!" });
+    console.error("Failed to fetch conversations:", err);
+    res.status(500).json({ error: "Failed to fetch conversations" });
   }
 });
 
-// Getting specific message history including tool roles and tool_call_id
+// Load messages for a conversation when clicked in Navbar
 app.get("/api/conversations/:id/messages", async (req, res) => {
   try {
-    const [rows] = await pool.execute(
-      "SELECT id, role, content, tool_call_id, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC",
-      [req.params.id]
+    const convId = Number(req.params.id);
+    if (!Number.isInteger(convId) || convId <= 0) {
+      return res.status(400).json({ error: "Invalid conversation ID" });
+    }
+
+    const [rows] = await pool.query(
+      "SELECT id, conversation_id, role, content, tool_call_id, created_at FROM messages WHERE conversation_id = ? ORDER BY id ASC",
+      [convId]
     );
 
-    const formattedMessages = rows.map((msg) => {
-      if (msg.role === "tool") {
-        return {
-          role: "tool",
-          tool_call_id: msg.tool_call_id,
-          content: msg.content,
-        };
-      }
-      return {
-        role: msg.role,
-        content: msg.content,
-      };
-    });
+    const formatted = rows
+      .map((row) => {
+        if (row.role === "assistant") {
+          const decoded = decodeStoredAssistantContent(row.content);
+          return {
+            id: row.id,
+            role: "assistant",
+            content: decoded.text,
+            tool_calls: decoded.tool_calls,
+          };
+        }
 
-    res.json(formattedMessages);
+        return {
+          id: row.id,
+          role: row.role,
+          content: row.content,
+          tool_call_id: row.tool_call_id,
+        };
+      })
+      // Hide tool-only/envelope messages that have no display text so chat bubbles stay clean
+      .filter((msg) => !(msg.role === "tool") && !(msg.role === "assistant" && !msg.content));
+
+    res.json(formatted);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Database failure!" });
+    console.error("Failed to fetch conversation messages:", err);
+    res.status(500).json({ error: "Failed to fetch messages" });
   }
 });
 
-// Delete a conversation by id
+// Delete a conversation (ON DELETE CASCADE removes its messages automatically)
 app.delete("/api/conversations/:id", async (req, res) => {
   try {
-    await pool.execute("DELETE FROM conversations WHERE id = ?", [
-      req.params.id,
-    ]);
-    res.sendStatus(204);
+    const convId = Number(req.params.id);
+    if (!Number.isInteger(convId) || convId <= 0) {
+      return res.status(400).json({ error: "Invalid conversation ID" });
+    }
+
+    await pool.query("DELETE FROM conversations WHERE id = ?", [convId]);
+    res.json({ success: true, id: convId });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Database failure!" });
+    console.error("Failed to delete conversation:", err);
+    res.status(500).json({ error: "Failed to delete conversation" });
   }
 });
 
-// Tool Result execution callback from  Side Panel
-app.post("/api/chat/tool-result", async (req, res) => {
-  const { conversationId, toolCallId, result } = req.body;
-
-  try {
-    await pool.execute(
-      "INSERT INTO messages (conversation_id, role, content, tool_call_id) VALUES (?, 'tool', ?, ?)",
-      [conversationId, JSON.stringify(result), toolCallId]
-    );
-
-    res.json({ success: true });
-  } catch (err) {
-    console.error("Failed to save tool result:", err);
-    res.status(500).json({ error: "Failed to save tool result" });
-  }
-});
-
-// --- Chat (streams tokens and tool calls via SSE) ---
+// Start or continue a chat turn
 app.post("/api/chat", async (req, res) => {
-  const { message, userProfile } = req.body;
-  let { conversationId } = req.body;
-  if (!message?.trim())
-    return res.status(400).json({ error: "message required" });
-
-  let history;
   try {
-    if (!conversationId) {
-      // Clean title formatting (max 40 chars, collapse spaces)
-      const cleanTitle = message.trim().replace(/\s+/g, " ").slice(0, 40);
-      const [result] = await pool.execute(
-        "INSERT INTO conversations (title) VALUES (?)",
-        [cleanTitle]
-      );
-      conversationId = result.insertId;
+    const { message, conversationId, messages = [], userProfile } = req.body;
+
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ error: "Message is required" });
     }
 
-    // Save user message to database
-    await pool.execute(
-      "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'user', ?)",
-      [conversationId, message]
-    );
+    const activeConvId = await ensureConversation(conversationId, message);
 
-    // Fetch conversation history
-    const [rows] = await pool.query(
-      `SELECT role, content, tool_call_id FROM (
-         SELECT id, role, content, tool_call_id FROM messages
-         WHERE conversation_id = ? ORDER BY id DESC LIMIT ?
-       ) AS recent ORDER BY id`,
-      [conversationId, MAX_HISTORY]
-    );
+    await saveMessage({
+      conversationId: activeConvId,
+      role: "user",
+      content: message,
+      toolCallId: null,
+    });
 
-    history = rows.map((msg) => {
-      const item = { role: msg.role, content: msg.content };
-      if (msg.tool_call_id) item.tool_call_id = msg.tool_call_id;
-      return item;
+    const lcMessages = toLangChainMessages(messages);
+    lcMessages.push(new HumanMessage(message));
+
+    await runAgentStream(res, {
+      messages: lcMessages,
+      userProfile,
+      conversationId: activeConvId,
     });
   } catch (err) {
-    console.error(err);
-    return res.status(500).json({ error: "Database error" });
-  }
-
-  res.set({
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
-  res.flushHeaders();
-  const send = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
-  send({ type: "start", conversationId: Number(conversationId) });
-
-  let fullText = "";
-  let toolCallsBuffer = [];
-
-  try {
-    // Inject user profile into system prompt if available
-    let dynamicSystemPrompt = SYSTEM_PROMPT;
-    if (userProfile) {
-      dynamicSystemPrompt += `\n\nUSER PROFILE DATA:\n${JSON.stringify(userProfile, null, 2)}`;
-    }
-
-    const stream = await client.chat.completions.create({
-      model: MODEL,
-      stream: true,
-      max_tokens: 2048,
-      messages: [{ role: "system", content: dynamicSystemPrompt }, ...history],
-      tools: TOOLS,
-      tool_choice: "auto",
-    });
-
-    res.on("close", () => stream.controller.abort());
-
-    for await (const chunk of stream) {
-      const delta = chunk.choices[0]?.delta;
-
-      // Handle plain text streaming
-      if (delta?.content) {
-        fullText += delta.content;
-        send({ type: "delta", text: delta.content });
-      }
-
-      // Buffer incoming tool call chunks from Gemini
-      if (delta?.tool_calls) {
-        for (const tcDelta of delta.tool_calls) {
-          const index = tcDelta.index;
-          if (!toolCallsBuffer[index]) {
-            toolCallsBuffer[index] = {
-              id: tcDelta.id || "",
-              type: "function",
-              function: { name: "", arguments: "" },
-            };
-          }
-          if (tcDelta.id) toolCallsBuffer[index].id = tcDelta.id;
-          if (tcDelta.function?.name)
-            toolCallsBuffer[index].function.name += tcDelta.function.name;
-          if (tcDelta.function?.arguments)
-            toolCallsBuffer[index].function.arguments += tcDelta.function.arguments;
-        }
-      }
-    }
-
-    // Save assistant text response if present
-    if (fullText) {
-      await pool.execute(
-        "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
-        [conversationId, fullText]
-      );
-    }
-
-    // Process and stream tool call requests to React
-    if (toolCallsBuffer.length > 0) {
-      for (const toolCall of toolCallsBuffer) {
-        await pool.execute(
-          "INSERT INTO messages (conversation_id, role, content) VALUES (?, 'assistant', ?)",
-          [conversationId, JSON.stringify(toolCall)]
-        );
-
-        send({ type: "tool_call", toolCall, conversationId });
-      }
-    }
-
-    send({ type: "done" });
-  } catch (error) {
-    console.error("AI API error:", error);
-    send({ type: "error", error: error.message || "An error occurred." });
-  } finally {
-    res.end();
+    console.error("POST /api/chat failed:", err);
+    res.status(500).json({ error: "Failed to process chat request" });
   }
 });
 
-app.listen(process.env.PORT || 3001, () =>
-  console.log(`API running on http://localhost:${process.env.PORT || 3001}`)
-);
+// Resume LangGraph turn after browser tool execution / HITL confirmation
+app.post("/api/chat/tool-result", async (req, res) => {
+  try {
+    const {
+      conversationId,
+      toolCallId,
+      toolName,
+      result,
+      messages = [],
+      userProfile,
+    } = req.body;
+
+    const activeConvId = await ensureConversation(conversationId, "Tool Follow-up");
+    const serializedResult =
+      typeof result === "string" ? result : JSON.stringify(result ?? {});
+
+    await saveMessage({
+      conversationId: activeConvId,
+      role: "tool",
+      content: serializedResult,
+      toolCallId: toolCallId || null,
+    });
+
+    const lcMessages = toLangChainMessages(messages);
+    lcMessages.push(
+      new ToolMessage({
+        name: toolName,
+        content: serializedResult,
+        tool_call_id: toolCallId ?? "",
+      })
+    );
+
+    await runAgentStream(res, {
+      messages: lcMessages,
+      userProfile,
+      conversationId: activeConvId,
+    });
+  } catch (err) {
+    console.error("POST /api/chat/tool-result failed:", err);
+    res.status(500).json({ error: "Failed to process tool result" });
+  }
+});
+
+const PORT = Number(process.env.PORT || 3001);
+app.listen(PORT, () => {
+  console.log(`Express + LangGraph JS server running on http://localhost:${PORT}`);
+});
